@@ -1,0 +1,108 @@
+# TabbyAPI config for Muse-Glimmer-1.5-30B EXL3 — 5.0 bpw A/B variant.
+# Identical to tabbyapi-config-muse.yml (4.5 bpw) except model_name and the
+# quant notes below: same draft model, cache, sampling. Serve with:
+#   bash tabbyAPI.sh muse-5.0
+# Mounted into the container at /app/config.yml via:  bash tabbyAPI.sh muse-5.0
+# Tuned for a single 24GB NVIDIA GPU (sm_89) + 64GB system RAM.
+#
+# Model: dense 29.6B causal LM (52 layers, hidden 6656, GQA 32/2, head_dim 128,
+# vocab 202048, 1M+ ctx) with a [Local x3, Global] repeating attention pattern
+# (39 SWA-2048 local + 13 global layers) and a frozen ~1.8B ViT-G/14 perception
+# encoder (image + video input). Built on the Muse Glimmer 1.0 architecture;
+# exllamav3 arch `MuseGlimmerForConditionalGeneration` (supported since exl3
+# v1.4.2; conversion done with the v1.7.5 tree in exl3-convert/exllamav3,
+# which matches the exllamav3 1.7.5 wheel pinned by the current
+# ghcr.io/theroyallab/tabbyapi:cu13 image, rebuilt 2026-12-20 from tabbyAPI
+# d6c644d — no custom Dockerfile needed, unlike the qwen4 setup).
+#
+# Message format: Muse Glimmer uses a channel-based template (reasoning /
+# content / tool / commentary), NOT tag-based tools. tabbyAPI's `muse_glimmer`
+# parser handles it (auto-detected from the checkpoint's special tokens; set
+# explicitly here). It supersedes tool_format/reasoning settings. The chat
+# template takes reasoning_effort (low|medium|high|xhigh, default xhigh) via
+# chat_template_kwargs — keep xhigh/high for coding + agentic work per the
+# model card.
+#
+# Model card sampling recommendation: temperature 1.0, top_p 0.95, top_k 64.
+#
+# Quant (convert.sh, exl3-convert/): 5.0 bpw body — A/B test vs the 4.5 bpw
+# build (tabbyapi-config-muse.yml). Everything else identical (head/vision 6
+# bpw, embeddings 16-bit, CAL_ROWS=217, out_scales auto), so the only variable
+# is body bits:
+#   cd exl3-convert && CUDA_ARCH=89 BITS=5.0 MODEL_NAME=Muse-Glimmer-1.5-30B \
+#     OUT_NAME=Muse-Glimmer-1.5-30B-exl3-5.0 ./convert.sh
+# Param split measured from the module tree:
+#   body 25.16B | head 1.345B | embed 1.345B | vision 1.922B  = 29.78B total
+# VRAM cost vs 4.5 bpw: body 13.20 -> 14.66 GiB (+1.47 GiB), total weights
+# 17.99 -> 19.46 GiB. Expected free VRAM: ~2060 MiB at 256K with the DFlash
+# drafter (vs 3566 MiB measured for the 4.5 build).
+#
+# VRAM budget (24GB GPU, ~23.57 GiB usable):
+#   weights (EXL3, on-disk == in-VRAM):        ~19.5 GiB at 5.0/6/6/16 bpw
+#     (body 25.16B*5.0/8 + head 1.345B*6/8 + embed 1.345B*2 + vision 1.922B*6/8,
+#      +~3% exl3 scale/codebook overhead)
+#   CUDA context / torch / workspace:          ~0.9 GiB
+#   KV cache: ONLY the 13 global-attn layers take the token pool (SWA layers
+#     use a fixed 2048-window buffer, ~40 MiB total), Q8 (8,8):
+#     13 layers x 2 kv_heads x 128 head_dim x 2 (K+V) x 1 B = ~6.5 KiB/tok
+#     => 128K tokens ~ 0.8 GiB, 256K ~ 1.6 GiB  (cheap — global-only KV)
+#   vision tower + prefill transients:         ~0.3 GiB
+#   => expected ~2060 MiB free at 256K with the DFlash drafter loaded
+#      (4.5 bpw build measured 3566 MiB under the same settings)
+
+network:
+  host: 0.0.0.0        # reachable from the pi container on the podman `llama` network
+  port: 5000
+  disable_auth: true   # local-only setup, same stance as the llama.cpp server here
+  enable_metrics: true
+
+model:
+  model_dir: /models
+  model_name: Muse-Glimmer-1.5-30B-exl3-5.0
+  max_seq_len: 262144   # same as the 4.5 bpw build (256K). KV is global-only
+    # (~6.5 KiB/tok Q8), so 256K costs only +0.85 GiB over
+    # 128K. Expected free after load: ~2060 MiB with the
+  # DFlash drafter at 256K (4.5 bpw measured 3566 MiB).
+  cache_size: 262144    # KV token pool shared by ALL concurrent seqs (multiple of 256)
+  cache_mode: "8,8"     # Q8 K/V
+  vision: true          # native VLM; ViT-G/14 tower ships in the quant (VISION_BITS)
+  muse_glimmer: true    # channel-based message format (reasoning/content/tool/commentary);
+  # supersedes tool_format + reasoning format settings
+  warmup: true          # compile kernels / capture CUDA graphs at load, not on first request
+  use_generation_config: true
+
+    # chunk_size: 2048    # prefill chunk; lower it if a long-prefill + concurrent-decode
+  # mix OOMs (transients scale with the chunk)
+
+# --- Phase 2: DFlash-2 speculative decoding (separate -assistant repo, NOT MTP) ---
+# The 1.5 release pairs the LM with a DFlash-2 drafter (measured: 2.77B params
+# — 2.27B MLP-heavy, 0.34B attn, 0.105B candidate selector, no embeddings; it
+# reads hidden taps from target layers 1/13/25/37/49 and drafts in blocks of
+# 16). Convert it with:
+#   cd exl3-convert && CUDA_ARCH=89 BITS=4.5 MODEL_NAME=Muse-Glimmer-1.5-30B-assistant \
+#     OUT_NAME=Muse-Glimmer-1.5-30B-assistant-exl3 ./convert.sh
+# (verified: config parses as DFlash2DraftModel on exllamav3 1.7.5, and it is
+# uncalibrated — no tokenizer files needed despite the repo shipping none, so
+# the conversion skips calibration entirely and takes minutes, not hours.)
+# Then uncomment the block below and restart. VRAM math: main quant measured
+# 19 GiB; the drafter adds ~1.5 GiB (2.77B @ 4.5 bpw) -> ~20.5 GiB weights,
+# leaving only ~0.6-0.8 GiB free at 128K. If that is too tight for your
+# workload, drop cache_size to 65536 (KV is ~6.5 KiB/tok, so 64K saves ~0.4
+# GiB) or re-convert the main model at BITS=4.0 (~17 GiB, frees ~2 GiB).
+# draft_num_tokens 15 = block_size - 1, the drafter's own default_draft_size cap.
+draft_model:
+  draft_mode: model                  # separate draft-model directory (not mtp)
+  draft_model_dir: /models           # joined with draft_model_name
+  draft_model_name: Muse-Glimmer-1.5-30B-assistant-exl3
+  draft_num_tokens: 15               # DFlash block is fixed-size (16); this caps
+  # the verified window
+  dynamic_draft: true                # shorten drafts when acceptance drops
+
+sampling:
+  override_preset: safe_defaults
+  # Model card recommendation (temp 1.0 / top_p 0.95 / top_k 64); top_p 0.95
+  # already matches safe_defaults, so only temperature + top_k are overridden.
+  temperature:
+    override: 1.0
+  top_k:
+    override: 64

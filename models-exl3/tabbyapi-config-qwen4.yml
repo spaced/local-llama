@@ -1,0 +1,154 @@
+# TabbyAPI config for Qwen4-35B-A3B EXL3 (turboderp/Qwen4-35B-A3B-exl3-4.17bpw_h5_ng8)
+# Mounted into the container at /app/config.yml via:  bash tabbyAPI.sh qwen4
+# Tuned for a single 24GB NVIDIA GPU + 64GB system RAM.
+#
+# Model: 35B total / ~3B active MoE (256 experts/layer, top-8, 40 layers),
+# hybrid attention (30 linear-attention + 10 full-attn), 1 MTP head layer
+# (own 256 experts), PLE ngram table (19.37 GiB file), native VLM.
+# Quant: 4.17bpw - turboderp's re-quant ("h5" hybrid bit-widths, "ng8" = ngram
+# table with K=8). Same table STRUCTURE as the 5.05bpw model's, but different
+# trellis data (re-quantized) -> this branch's own ngram file is required.
+# All 4 LFS files sha256-verified against the HF API lfs oids (2026-12-04).
+# Engine support: exllamav3 arch `qwen4_exp` (model_type qwen4_moe); the local
+# tabbyapi-qwen4:cu13 image (tabbyapi-qwen4.Dockerfile) has exllamav3 >= 1.7.0.
+# If this quant uses features newer than the image's exllamav3, load will fail
+# with a clear error -> rebuild the image from upstream main.
+#
+# Byte breakdown (safetensors shard headers; EXL3 keeps on-disk == in-VRAM size):
+#   3 model shards (ALL weights: 10,240 routed experts + attn + embeds +
+#   MTP incl. its 256 experts + vision):  18.81 GiB   (metadata.total_size
+#   = 20,198,612,940 bytes)
+#   ngram_embedding.safetensors (PLE table): 19.37 GiB -> disk-streamed (ngram_ram:
+#   false; hot rows live in the reclaimable page cache, nothing pinned)
+#
+# VRAM budget with cpu_moe_split_experts: 0   <- the whole point of 4.17bpw
+#   ALL weights (experts + everything else):     18.81 GiB
+#   CUDA context / torch / workspace:            ~0.9 GiB
+#   KV cache @ 128K tokens, Q8, 11 full-attn layers: ~1.6 GiB (~12 KiB/tok)
+#   MTP draft cache + misc:                      ~0.3 GiB
+#   ------------------------------------------------------
+#   total:                                       ~21.6 GiB -> ~2 GiB headroom
+#   No CPU-resident experts -> no GPU<->CPU relay in the decode loop, no
+#   thread-pinning stragglers (the failure mode of the 5.05bpw + split=64
+#   setup: ~40% GPU util, high host system-time).
+#   If load OOMs (CUDA graphs + vision tower ate the headroom for the
+#   5.05bpw model at split=48): fall back to cpu_moe_split_experts: 64
+#   (moves ~3.5 GiB of experts to RAM, costs decode speed via the relay).
+#
+# CPU / RAM side
+#   (no expert arena - nothing MoE-side on CPU)
+#   PLE ngram table: on disk, hot rows in page cache (reclaimable): ~0 committed
+#   sysmem_kv_cache (pinned, committed at load):     8 GiB
+#   total system RAM hard-used:                      ~13-15 GiB of 64 GB
+#   (rest of free RAM = page cache + headroom, all reclaimable)
+#
+# Runtime behaviour (ExLlamaV3 env vars, defaults shown; override via an
+# `environment:`-equivalent in tabbyAPI.sh if tuning):
+#   EXL3_MOE_CPU_SWAP=1        dynamic hot/cold placement: the GPU's 192 and the
+#                              CPU's 64 expert slots per layer hold a CHANGING
+#                              set; router->slot map decides placement each forward
+#   EXL3_MOE_CPU_PROMOTE=4     4 spare GPU slots/layer; a hot expert the CPU had
+#                              to compute is DMA'd into a spare slot (pinned arena)
+#   EXL3_MOE_ARENA_HUGE=2m     optional: back the arena with 2 MiB hugetlbfs pages
+#                              (needs `sudo sysctl vm.nr_hugepages=<pages>`, pages
+#                              = arena GiB x 512). 4K-page arena costs up to ~19%
+#                              of decode time on some hosts (club-3090#1542)
+
+network:
+  host: 0.0.0.0        # reachable from the pi container on the podman `llama` network
+  port: 5000
+  disable_auth: true   # local-only setup, same stance as the llama.cpp server here
+  enable_metrics: true # /metrics — includes spec-decode (MTP draft) acceptance stats
+
+model:
+  model_dir: /models
+  model_name: Qwen4-35B-A3B-exl3-4.17bpw_h5_ng8
+  max_seq_len: 147456
+  cache_size:  147456  # KV token pool shared by ALL concurrent seqs; multiple of 256.
+                       # Qwen4's KV is cheap (~12 KiB/tok Q8). Was 163840 (773 MiB free
+                       # post-load), but concurrent sub-agents OOM'd in bc_attn during a
+                       # 4096-tok prefill: 4 jobs x decode + MTP verify rows + prefill
+                       # chunk transients > 773 MiB headroom. Now 147456 (144K): ~950 MiB
+                       # free post-load, with chunk_size 2048 + draft_max_rows 8 shrinking
+                       # the transients. Lost VRAM capacity is replaced by
+                       # memory.sysmem_kv_cache below (evicted pages -> system RAM, not
+                       # lost). sysmem_kv_cache needs paged KV (yes, bc_attn) +
+                       # exl3 >= 1.6.2 (yes, 1.7.1). 3rd tier: enabled in memory:
+                       # disk_cache_dir: /tmp/tabby-diskcache (container-local, see below)
+  cache_mode: "8,8"    # Q8 K/V
+  vision: true         # native VLM; vision tower ships in the quant @ 8bpw
+  warmup: false         # compile kernels / capture CUDA graphs at load, not on first request
+  use_generation_config: true   # fall back to the model's generation_config.json sampling
+  chunk_size: 2048     # prefill chunk. 4096 (club-3090's value) is fine single-stream but
+                       # prefill transients scale with the chunk; 2048 halves the VRAM spike
+                       # that OOM'd under concurrent agents. Ingestion ~somewhat slower,
+                       # output bit-identical.
+
+  # --- CPU MoE expert split ---
+#  cpu_moe_split_experts: 0    # 4.17bpw fits ALL 18.81 GiB of weights in VRAM with
+                              # ~2 GiB headroom -> nothing on CPU, no relay bottleneck.
+                              # (History: the 5.05bpw model needed 64 here - 18.90 GiB
+                              # experts alone didn't fit; 48 OOM'd at load on this
+                              # 23.57 GiB GPU. With 4.17bpw that trade-off vanishes.)
+#  cpu_moe_threads: 7          # INERT while split=0 (no CPU experts); kept so the
+                              # split=64 fallback works. 9800X3D = 8 physical cores.
+#  cpu_moe_pinned_arena: true  # INERT while split=0 (no arena to pin); kept for the
+                              # split=64 fallback
+
+  # PLE ngram table (19.37 GiB): disk-streamed (engine default) instead of pinned in
+  # system RAM. A/B benched 2026-12-14 (bench/ngram_ab_results/20261214-100122,
+  # page cache dropped before phase B): steady decode 205.4 (SSD) vs 208.7 (RAM) t/s
+  # = -1.6%, within run noise; cold 4.5k-token prefill unaffected (chunked row
+  # prefetch hides NVMe latency, ~8.6k tok/s); the page cache absorbs the hot rows
+  # after the first request, so steady state is cache-backed with SSD as backstop.
+  # Reclaims ~19.4 GiB of committed RAM. Flip to true only if RAM is abundant and
+  # the last ~2% of decode matters more (old comment claimed "strictly faster" -
+  # measured, it is not).
+  ngram_ram: false
+
+  # Agentic-coding serving profile (club-3090's demonstrated settings for this
+  # architecture); reasoning/tool_calls_in_reasoning/start_in_reasoning are
+  # already at their defaults (true/true/auto)
+  tool_format: qwen3_coder
+
+  # If OOM persists after the above, escalate in this order (all verified levers):
+  #   max_batch_size: 2      -> fewer concurrent jobs (default for this recurrent model is 4)
+  #   EXL3_GRAPHS=0 env      -> no per-(bsz,q_len) CUDA-graph pools; a few % slower decode
+  #   EXL3_BC_ATTN=0 env     -> the OOM'ing C++ block-cache attention path falls back to
+  #                             eager attention (bigger transient buffers, different profile)
+
+draft_model:
+  draft_mode: mtp      # MTP head shipped in the model folder (6bpw)
+  draft_num_tokens: 4  # CEILING with dynamic_draft, not a fixed depth
+  dynamic_draft: true  # shorten drafts when acceptance drops (club-3090 measured
+                       # acceptance 0.688 / accept_len 3.31 with these settings)
+  draft_max_rows: 8    # cap on rows per verify step (bsz * (1 + draft)). At the recurrent
+                       # default max_batch_size 4 that's 20 rows uncapped; 8 shrinks decode
+                       # transients exactly in the concurrent case. MTP's win is mostly
+                       # single-stream anyway. 0 = no ceiling (old behaviour).
+
+memory:
+  # Second-tier KV cache in system RAM: pages evicted from the (now smaller) VRAM pool
+  # land here instead of forcing a re-prefill or shrinking effective multi-agent capacity.
+  # NOTE: this is RESERVED, not a cap - the full size is mmap'd + page-locked at load
+  # (exllamav3 PinnedArena); a host that can't hold it fails at startup, not mid-gen.
+  # 8 GiB ~= 650k tokens ~= 6 contexts at 100k (~4.4x the 147k VRAM pool) - enough to
+  # park several >100k sub-agent contexts between turns. Was 16 GiB back when ngram_ram
+  # also held 19.4 GiB; with the table on SSD, 8 GiB keeps the hard commitment lean.
+  # Watch kv_cache_sysmem_tokens + the sysmem share of hit rate in /metrics; if the tier
+  # runs full and evicts, pages now spill to the 3rd tier below instead of being lost.
+  sysmem_kv_cache: 8192
+
+  # Third tier: container-local disk spill, deliberately NOT a host mount. /tmp lives in
+  # the container's writable layer, so --rm wipes it on every restart - fine, its job is
+  # in-session spill (pages that leave the 8 GiB RAM tier restore from disk instead of
+  # re-prefilling), not persistence across restarts. Write-through from the CPU tier,
+  # plus flush_on_idle (default true) writes complete VRAM pages when idle. Budget 50 GiB
+  # (engine default), LRU-evicted across model fingerprints; writes also stop below ~16 GB
+  # free on the volume (engine min_free guard). Requires sysmem_kv_cache > 0 (yes) and
+  # exl3 >= 1.6.2 (yes, 1.7.1). Experimental upstream.
+  disk_cache_dir: /tmp/tabby-diskcache
+  disk_cache_size: 51200
+
+sampling:
+  override_preset: safe_defaults
